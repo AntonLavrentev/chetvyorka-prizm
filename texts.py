@@ -87,7 +87,7 @@ RULES = (
     "4️⃣ Четвёртый игрок — и блок PRIZM называет победителя\n"
     "5️⃣ Банк уходит на кошелёк победителя автоматически\n\n"
     "⏳ Комната не собралась за 12 ч — ставки возвращаются.\n"
-    "🔍 Каждый итог можно пересчитать: формула открыта на GitHub."
+    "🔍 Каждый итог можно пересчитать: формула открыта на <a href=\"https://github.com/AntonLavrentev/chetvyorka-prizm\">GitHub</a>."
 )
 
 # ---------- оплата ----------
@@ -141,7 +141,7 @@ PROOF = (
     "Блок PRIZM: <code>{block}</code>\n\n"
     "Ставки по порядку:\n{txs}\n\n"
     "Формула: sha256(«блок:комната») по модулю 4 → <b>{idx}</b> → игрок №{n}\n\n"
-    "Пересчитать самому:\n<code>python proverka.py {block} {room}</code>"
+    "Пересчитать самому:\n<code>python proverka.py {block} {room}</code>\n\n📂 Код и формула: <a href=\"https://github.com/AntonLavrentev/chetvyorka-prizm\">GitHub</a>"
 )
 
 SENT = "💸 Отправлено <b>{amount:g} PRIZM</b>\nТранзакция: <code>{tx}</code>"
