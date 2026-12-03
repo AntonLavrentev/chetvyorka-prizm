@@ -1,12 +1,16 @@
 """Telegram-часть бота «Четвёрка PRIZM» (aiogram 3)."""
 import asyncio
+import json
 import logging
+import os
+import time
 from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message,
+from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery,
+                           InlineQueryResultArticle, InputTextMessageContent, KeyboardButton, Message,
                            ReplyKeyboardMarkup)
 
 import config as C
@@ -87,7 +91,8 @@ def menu():
     return ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
         [KeyboardButton(text=T.BTN_PLAY)],
         [KeyboardButton(text=T.BTN_GAMES), KeyboardButton(text=T.BTN_RULES)],
-        [KeyboardButton(text=T.BTN_FUND), KeyboardButton(text=T.LANG_BTN)]])
+        [KeyboardButton(text=T.BTN_INVITE_MENU), KeyboardButton(text=T.BTN_FUND)],
+        [KeyboardButton(text=T.LANG_BTN)]])
 
 
 @dp.update.outer_middleware()
@@ -121,7 +126,7 @@ async def menu_play(c: CallbackQuery):
 @dp.message(Command("rassylka"))
 async def rassylka_test(m: Message):
     if is_admin(m):
-        await m.answer(T.NEWS_LEAGUES, reply_markup=await news_kb())
+        await m.answer(T.NEWS_UPDATE, reply_markup=await news_kb())
         await m.answer(T.ADMIN_NEWS_HINT + f"\nПолучателей: {len(game.audience())}")
 
 
@@ -133,12 +138,15 @@ async def rassylka_all(m: Message):
     ids = game.audience()
     ok = 0
     for tg in ids:
+        use(game.user_lang(tg))  # каждому на его языке
+        kb = await news_kb()
         try:
-            await bot.send_message(tg, T.NEWS_LEAGUES, reply_markup=kb)
+            await bot.send_message(tg, T.NEWS_UPDATE, reply_markup=kb)
             ok += 1
         except Exception as e:
             log.warning("рассылка %s: %s", tg, e)
         await asyncio.sleep(0.05)  # не больше ~20 сообщений в секунду
+    use("ru")
     await m.answer(T.ADMIN_NEWS_DONE.format(ok=ok, total=len(ids), fail=len(ids) - ok))
 
 
@@ -228,7 +236,7 @@ async def rules(m: Message):
 @dp.message(F.text.in_(both("BTN_GAMES")))
 async def my_games(m: Message):
     rows = game.my_games(m.from_user.id)
-    text = T.MY_HEAD + "\n" + "\n".join(rows) if rows else T.MY_EMPTY
+    text = T.MY_HEAD + "\n" + game.my_totals(m.from_user.id) + "\n\n" + "\n".join(rows) if rows else T.MY_EMPTY
     await m.answer(text + "\n\n" + game.collector_line(m.from_user.id), reply_markup=menu())
 
 
@@ -238,6 +246,45 @@ async def proof(c: CallbackQuery):
     if text:
         await c.message.answer(text)
     await c.answer()
+
+
+@dp.callback_query(F.data.startswith("sub:"))
+async def sub(c: CallbackQuery):
+    try:
+        stake = int(c.data.split(":")[1])
+    except ValueError:
+        return await c.answer()
+    if stake not in C.STAKES:
+        return await c.answer()
+    on = game.subscribe(c.from_user.id, stake)
+    await c.answer((T.SUB_ON if on else T.SUB_OFF).format(stake=T.num(stake)), show_alert=True)
+
+
+@dp.message(F.text.in_(both("BTN_INVITE_MENU")))
+async def invite_menu(m: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.BTN_INVITE,
+                                                                     url=await invite_url(m.from_user.id))]])
+    await m.answer(T.INVITE_MENU + "\n\n" + game.collector_line(m.from_user.id), reply_markup=kb)
+
+
+@dp.inline_query()
+async def inline(q: InlineQuery):
+    """Волна 2, п.7: @Chetvyorka_prizm_bot в любом чате — карточки комнат."""
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=u{q.from_user.id}"
+    items = []
+    for s in C.STAKES:
+        room, n, _ = game.room_state(s)
+        league = T.LEAGUE_NAME[C.league_of(s)]
+        title = f"{T.num(s)} PRIZM · {T.seats(n)}"
+        text = T.INLINE_CARD.format(league=league, stake=T.num(s), room=room["id"], seats=T.seats(n), left=C.PLAYERS - n)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.BTN_TAKE_SEAT, url=link)]])
+        items.append((-n, s, InlineQueryResultArticle(id=f"s{s}", title=title, description=league,
+                                                      input_message_content=InputTextMessageContent(
+                                                          message_text=text, parse_mode="HTML"),
+                                                      reply_markup=kb)))
+    items.sort(key=lambda x: (x[0], x[1]))
+    await q.answer([x[2] for x in items], cache_time=10, is_personal=True)
 
 
 @dp.callback_query(F.data.startswith("paid:"))
@@ -268,6 +315,7 @@ async def pick(c: CallbackQuery):
     link = f"https://t.me/{me.username}?start=u{c.from_user.id}"
     share = f"https://t.me/share/url?url={quote(link)}&text={quote(T.INVITE)}"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.BTN_PAID, callback_data=f"paid:{amount}")],
+                                               [InlineKeyboardButton(text=T.BTN_SUB, callback_data=f"sub:{stake}")],
                                                [InlineKeyboardButton(text="👥 Позвать друга", url=share)]])
     await c.message.answer(T.PAY.format(stake=T.num(stake), league=T.LEAGUE_NAME[C.league_of(stake)],
                                         room=room["id"], n=n, seats=T.seats(n), account=C.BOT_ACCOUNT,
@@ -360,11 +408,20 @@ async def loop():
             log.warning("сверка ключа: %s", e)
             await asyncio.sleep(C.POLL_SECONDS)
     await game.recover()
+    heart = os.path.join(os.path.dirname(os.path.abspath(C.DB_PATH)), "heartbeat")  # для стража (_деплой/straz.py)
+    fails = 0
     while True:
         try:
             await game.tick()
+            fails = 0
         except Exception as e:
+            fails += 1
             log.warning("такт: %s", e)
+        try:
+            with open(heart, "w") as f:
+                json.dump({"ts": time.time(), "fails": fails}, f)
+        except OSError:
+            pass
         await asyncio.sleep(C.POLL_SECONDS)
 
 

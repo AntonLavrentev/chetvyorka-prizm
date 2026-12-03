@@ -1,4 +1,5 @@
 """Логика игры. Не зависит от Telegram: уведомления идут через notify(tg_id, text)."""
+import asyncio
 import datetime
 import secrets
 import sqlite3
@@ -269,12 +270,34 @@ class Game:
                                                      seats=T.seats(len(bets))))
             # живые комнаты: остальным игрокам — «+1 игрок»
             left = C.PLAYERS - len(bets)
+            if left == 1:
+                await self.alert_subs(stake, room["id"], {b["tg_id"] for b in bets})
             for b in bets:
                 if b["tg_id"] != tg_id:
                     self.speak(b["tg_id"])
                     tail = T.PLUS_LAST if left == 1 else T.PLUS_MORE.format(left=left)
                     await self.notify(b["tg_id"], T.PLUS_ONE.format(room=room["id"], seats=T.seats(len(bets)),
                                                                     tail=tail), [(T.BTN_INVITE, "invite")])
+
+    # ---------- волна 2, п.1: «🔔 Сообщить, когда 3 из 4» ----------
+    def subscribe(self, tg_id: int, stake: int) -> bool:
+        """Переключатель подписки. True — подписан."""
+        if self.con.execute("SELECT 1 FROM subs WHERE tg_id=? AND stake=?", (tg_id, stake)).fetchone():
+            self.con.execute("DELETE FROM subs WHERE tg_id=? AND stake=?", (tg_id, stake))
+            self.con.commit()
+            return False
+        self.con.execute("INSERT INTO subs(tg_id, stake, ts) VALUES(?,?,?)", (tg_id, stake, self.now()))
+        self.con.commit()
+        return True
+
+    async def alert_subs(self, stake: int, room_id: int, in_room: set):
+        rows = self.con.execute("SELECT tg_id FROM subs WHERE stake=?", (stake,)).fetchall()
+        for r in rows:
+            if r["tg_id"] in in_room:
+                continue
+            self.speak(r["tg_id"])
+            await self.notify(r["tg_id"], T.SUB_ALERT.format(stake=T.num(stake), room=room_id, seats=T.seats(3)),
+                              [(T.BTN_TAKE_SEAT, f"stake:{stake}")])
 
     # ---------- розыгрыш ----------
     async def draw(self, height: int):
@@ -296,14 +319,14 @@ class Game:
             badges = self.guardian_badges([o["sender"] for o in bets])
             for k, b in enumerate(bets):
                 self.speak(b["tg_id"])
-                badges = self.guardian_badges([o["sender"] for o in bets])
                 players = "\n".join(
                     T.PLAYER.format(icon="🏆" if j == i else "▫️", k=j + 1, wallet=T.short(o["sender"]),
-                                    mark=badges.get(o["sender"], "") + (" ← вы" if j == k else ""))
+                                    mark=badges.get(o["sender"], "") + (T.YOU_MARK if j == k else ""))
                     for j, o in enumerate(bets))
                 you = T.YOU_WIN if k == i else T.YOU_LOSE.format(you=k + 1)
                 text = T.RESULT.format(room=room["id"], players=players, n=i + 1, bank=bank / NQT, you_line=you)
-                btns = [(T.BTN_PROOF, f"proof:{room['id']}")]
+                btns = [(T.BTN_AGAIN.format(stake=T.num(room["stake"])), f"stake:{room['stake']}"),
+                        (T.BTN_PROOF, f"proof:{room['id']}")]
                 if k == i:
                     btns.append((T.BTN_TIP, f"tip:{bank}"))
                 elif b["sender"] not in badges:
@@ -364,8 +387,27 @@ class Game:
             out.append(T.MY_ROW.format(room=r["id"], stake=r["stake"], status=st))
         return out
 
+    def my_totals(self, tg_id: int) -> str:
+        games = self.con.execute("SELECT COUNT(*) FROM bets b JOIN rooms r ON r.id=b.room_id "
+                                 "WHERE b.tg_id=? AND r.status='done'", (tg_id,)).fetchone()[0]
+        wins = self.con.execute("SELECT r.id FROM bets b JOIN rooms r ON r.id=b.room_id "
+                                "WHERE b.tg_id=? AND r.status='done' AND r.winner_bet=b.id", (tg_id,)).fetchall()
+        won = sum(sum(x["amount_nqt"] for x in self.bets(w["id"])) for w in wins) / NQT
+        return T.MY_TOTALS.format(games=games, wins=len(wins), won=T.num_f(won))
+
     # ---------- таймаут ----------
     async def timeouts(self):
+        # волна 2, п.3: за 2 ч до возврата — одно напоминание игрокам комнаты
+        warn = self.now() - (C.ROOM_TIMEOUT_H - 2) * 3600
+        for room in self.con.execute("SELECT * FROM rooms WHERE status='open' AND first_bet_ts IS NOT NULL "
+                                     "AND first_bet_ts < ? AND COALESCE(warned,0)=0", (warn,)).fetchall():
+            self.con.execute("UPDATE rooms SET warned=1 WHERE id=?", (room["id"],))
+            self.con.commit()
+            bets = self.bets(room["id"])
+            for b in bets:
+                self.speak(b["tg_id"])
+                await self.notify(b["tg_id"], T.ROOM_2H.format(room=room["id"], seats=T.seats(len(bets)),
+                                                               left=C.PLAYERS - len(bets)), [(T.BTN_INVITE, "invite")])
         limit = self.now() - C.ROOM_TIMEOUT_H * 3600
         rooms = self.con.execute("SELECT * FROM rooms WHERE status='open' AND first_bet_ts IS NOT NULL "
                                  "AND first_bet_ts < ?", (limit,)).fetchall()
@@ -487,6 +529,63 @@ class Game:
         bal = await self.node.balance_nqt(C.BOT_ACCOUNT)
         await self.notify(C.ADMIN_ID, self.summary_text(bal, bal - self.locked_nqt()))
 
+    # ---------- волна 2, п.9: «Золотой час» — пятница 20:00 МСК, всем, кто хоть раз ставил ----------
+    GOLDEN_WEEKDAY, GOLDEN_HOUR = 4, 20
+
+    def players(self):
+        return [r[0] for r in self.con.execute("SELECT DISTINCT tg_id FROM bets")]
+
+    async def golden_hour(self):
+        now = datetime.datetime.fromtimestamp(self.now(), self.MSK)
+        week = f"{now.isocalendar()[0]}-{now.isocalendar()[1]}"
+        if now.weekday() != self.GOLDEN_WEEKDAY or now.hour != self.GOLDEN_HOUR \
+                or kv_get(self.con, "golden_week") == week:
+            return
+        kv_set(self.con, "golden_week", week)
+        for tg in self.players():
+            self.speak(tg)
+            await self.notify(tg, T.GOLDEN, [(T.BTN_PLAY_INLINE, "menu:play"), (T.BTN_INVITE, "invite")])
+            await asyncio.sleep(0.05)
+        use("ru")
+
+    # ---------- волна 2, п.10: недельный топ в канал — воскресенье 20:00 МСК ----------
+    TOP_WEEKDAY, TOP_HOUR = 6, 20
+
+    def last_wallet(self, tg_id: int):
+        r = self.con.execute("SELECT sender FROM bets WHERE tg_id=? ORDER BY id DESC LIMIT 1", (tg_id,)).fetchone()
+        return r["sender"] if r else None
+
+    def top_text(self):
+        since = self.now() - 7 * 86400
+        active = self.con.execute(
+            "SELECT b.tg_id, COUNT(*) n FROM bets b JOIN rooms r ON r.id=b.room_id "
+            "WHERE b.ts>? AND r.status='done' GROUP BY b.tg_id ORDER BY n DESC LIMIT 3", (since,)).fetchall()
+        hosts = {}
+        for r in self.con.execute("SELECT ref FROM users WHERE ref LIKE 'u%'"):
+            if r["ref"][1:].isdigit():
+                hosts[int(r["ref"][1:])] = 0
+        coll = sorted(((self.friends_in_game(h), h) for h in hosts), reverse=True)
+        coll = [(n, h) for n, h in coll if n > 0][:3]
+        if not active and not coll:
+            return None
+        medals = ["🥇", "🥈", "🥉"]
+        line = lambda k, tg, n, unit: f"{medals[k]} {T.short(self.last_wallet(tg) or '—')} · {n} {unit}"
+        a = "\n".join(line(k, r["tg_id"], r["n"], "игр") for k, r in enumerate(active)) or "—"
+        c = "\n".join(line(k, h, n, "друзей") for k, (n, h) in enumerate(coll)) or "—"
+        return T.TOP_POST.format(active=a, collectors=c)
+
+    async def weekly_top(self):
+        now = datetime.datetime.fromtimestamp(self.now(), self.MSK)
+        week = f"{now.isocalendar()[0]}-{now.isocalendar()[1]}"
+        if now.weekday() != self.TOP_WEEKDAY or now.hour != self.TOP_HOUR or kv_get(self.con, "top_week") == week:
+            return
+        kv_set(self.con, "top_week", week)
+        ch = kv_get(self.con, "channel")
+        use("ru")
+        text = self.top_text()
+        if ch and text:
+            await self.notify(ch, text, [(T.BTN_CHANNEL_PLAY, "play")])
+
     # ---------- один такт ----------
     async def tick(self):
         height = await self.node.height()
@@ -504,3 +603,5 @@ class Game:
         await self.send_payouts()
         await self.check_reserve()
         await self.morning_summary()
+        await self.golden_hour()
+        await self.weekly_top()

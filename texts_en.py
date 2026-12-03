@@ -171,7 +171,6 @@ BTN_PLAY_INLINE = "🎲 Place a bet"
 # ---------- language switch ----------
 LANG_BTN = "🌐 Русский"
 
-
 # 03.12, Евдокия: язык, причины возврата, числа через запятую
 LANG_DONE = "🌐 Language — English."
 REASON = {
@@ -191,3 +190,41 @@ def num_f(x: float) -> str:
     whole = int(x)
     cents = round((x - whole) * 100)
     return f"{whole:,}" + (f".{cents:02d}" if cents else "")
+
+# 03.12: update broadcast (Lingva Linda)
+NEWS_UPDATE = (
+    "🆕 <b>PRIZM Four: update 03.12</b>\n" + LINE + "\n"
+    "⏰ Took an amount and didn't send it — the bot reminds you in 30 minutes. "
+    "The «✅ I've paid» button shows whether the bot sees your transfer.\n\n"
+    "🟢 Rooms come alive: the bot messages «+1 player» and «one seat left» as people join your table.\n\n"
+    "📢 Results channel <a href=\"https://t.me/chetverka_prizm\">@chetverka_prizm</a> (in Russian): "
+    "every finished room gets a post with wallets, winner and block.\n\n"
+    "💛 «Bot fund» in the menu: donate any amount ending in .66. "
+    "Winners can leave a 1 % tip if they like. The bot takes no commission from games.\n\n"
+    "🏅 Collector status — three friends placed a bet through your link.\n\n"
+    "🛡 A badge next to the wallets of PRIZM Guardians. The «🌐 Русский» button switches the bot to Russian. "
+    "Code and formula are on <a href=\"https://github.com/AntonLavrentev/chetvyorka-prizm\">GitHub</a>.\n" + LINE + "\n"
+    "Every room gives you a 1 in 4 chance. Bring a friend — the table fills up faster."
+)
+
+# 03.12, wave 2 (Lingva Linda; TOP_POST stays Russian — channel post)
+YOU_MARK = " ← you"
+BTN_SUB = "🔔 Ping me at 3 of 4"
+SUB_ON = "🔔 Done. When a {stake} PRIZM room is down to one free seat, the bot will message you."
+SUB_OFF = "🔕 Alerts for {stake} PRIZM are off."
+SUB_ALERT = ("🔔 <b>Room #{room} · {stake} PRIZM</b>\n{seats}\n\n"
+             "One seat left. The fourth bet — and a PRIZM block names the winner.")
+BTN_TAKE_SEAT = "🎲 Take the seat"
+BTN_AGAIN = "🔁 Again · {stake}"
+ROOM_2H = ("⏳ Room #{room}: stakes return in 2 hours.\n{seats}\n\n"
+           "Players missing: {left}. Bring a friend — the table fills up sooner.")
+MY_TOTALS = "Played: {games} · wins: {wins} · won: {won} PRIZM"
+BTN_INVITE_MENU = "👥 Invite a friend"
+INVITE_MENU = ("👥 Your personal link — button below. "
+               "Three friends bet through it — and you get 🏅 Collector status.")
+INLINE_CARD = ("🎲 <b>PRIZM Four</b> · {league}\n"
+               "Room #{room} · stake {stake} PRIZM\n{seats}  free seats: {left}\n\n"
+               "Four stakes — one pot. A PRIZM block picks the winner.")
+GOLDEN = ("✨ <b>PRIZM Four Golden Hour</b>\n" + LINE + "\n"
+          "Friday, 20:00 MSK — everyone at the tables. Rooms fill in minutes, the chance is 1 in 4, a PRIZM block names the winner.\n\n"
+          "Pick a stake and bring a friend.")

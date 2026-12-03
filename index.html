@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Четвёрка PRIZM — проверка победителя</title>
+<style>
+  :root { color-scheme: light dark; --bg:#0f1115; --card:#181b22; --fg:#e8eaf0; --mut:#9aa3b2; --acc:#8b5cf6; --ok:#22c55e; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f5f6fa; --card:#fff; --fg:#151821; --mut:#5b6475; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:560px; margin:0 auto; padding:32px 20px 48px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--mut); margin:0 0 24px; }
+  .card { background:var(--card); border-radius:16px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-size:14px; color:var(--mut); margin:12px 0 4px; }
+  input { width:100%; font:inherit; padding:12px; border-radius:10px; border:1px solid #8884; background:transparent; color:inherit; }
+  button { margin-top:16px; width:100%; font:inherit; font-weight:600; padding:12px; border:0; border-radius:10px; background:var(--acc); color:#fff; cursor:pointer; }
+  .seats { font-size:32px; letter-spacing:6px; margin:8px 0; }
+  .big { font-size:22px; font-weight:700; }
+  code { font-family:ui-monospace, Consolas, monospace; font-size:13px; word-break:break-all; color:var(--mut); }
+  a { color:var(--acc); }
+  .lang { float:right; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <a class="lang" href="#" id="lang">English</a>
+  <h1 data-ru="🔍 Проверка победителя" data-en="🔍 Check the winner"></h1>
+  <p class="sub" data-ru="Четвёрка PRIZM · пересчёт прямо в браузере, без бота и без сервера"
+     data-en="PRIZM Four · recalculated right in your browser, no bot, no server"></p>
+
+  <div class="card">
+    <label for="block" data-ru="ID блока PRIZM" data-en="PRIZM block ID"></label>
+    <input id="block" inputmode="numeric" autocomplete="off">
+    <label for="room" data-ru="Номер комнаты" data-en="Room number"></label>
+    <input id="room" inputmode="numeric" autocomplete="off">
+    <button id="go" data-ru="Пересчитать" data-en="Recalculate"></button>
+  </div>
+
+  <div class="card" id="out" hidden>
+    <div class="seats" id="seats"></div>
+    <div class="big" id="who"></div>
+    <p><code id="calc"></code></p>
+    <p class="sub" data-ru="Игроки пронумерованы по порядку ставок: высота блока, затем ID транзакции. Список ставок — под кнопкой «🔍 Проверить честность» в боте."
+       data-en="Players are numbered in bet order: block height, then transaction ID. The bet list is under the «🔍 Check fairness» button in the bot."></p>
+  </div>
+
+  <div class="card">
+    <b data-ru="Формула" data-en="Formula"></b>
+    <p><code>номер = int(sha256("&lt;ID блока&gt;:&lt;номер комнаты&gt;"), 16) % 4</code></p>
+    <p class="sub" data-ru="Блок — первый блок PRIZM выше блока с 4-й ставкой. Его ID заранее не знает никто: ни игроки, ни бот."
+       data-en="The block is the first PRIZM block above the one with the 4th bet. Nobody knows its ID in advance — not the players, not the bot."></p>
+    <a href="https://github.com/AntonLavrentev/chetvyorka-prizm" data-ru="Код бота на GitHub" data-en="Bot code on GitHub"></a>
+    · <a href="https://t.me/Chetvyorka_prizm_bot" data-ru="Бот" data-en="Bot"></a>
+    · <a href="https://t.me/chetverka_prizm" data-ru="Канал итогов" data-en="Results channel"></a>
+  </div>
+</main>
+<script>
+const q = new URLSearchParams(location.search);
+let lang = q.get("lang") === "en" || (!q.get("lang") && !/^(ru|uk|be|kk)/i.test(navigator.language)) ? "en" : "ru";
+const $ = id => document.getElementById(id);
+
+function paint() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-ru]").forEach(el => el.textContent = el.dataset[lang]);
+  $("lang").textContent = lang === "ru" ? "English" : "Русский";
+  if (!$("out").hidden) calc();
+}
+
+async function calc() {
+  const block = $("block").value.trim(), room = $("room").value.trim();
+  if (!/^\d+$/.test(block) || !/^\d+$/.test(room)) { $("out").hidden = true; return; }
+  const bytes = new TextEncoder().encode(`${block}:${parseInt(room, 10)}`);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, "0")).join("");
+  const i = Number(BigInt("0x" + hex) % 4n);
+  $("seats").textContent = [0, 1, 2, 3].map(k => k === i ? "🏆" : "▫️").join("");
+  $("who").textContent = lang === "ru" ? `Победил игрок №${i + 1} из 4` : `Winner: player #${i + 1} of 4`;
+  $("calc").textContent = `sha256("${block}:${parseInt(room, 10)}") = ${hex} → mod 4 = ${i}`;
+  $("out").hidden = false;
+}
+
+$("go").onclick = calc;
+$("lang").onclick = e => { e.preventDefault(); lang = lang === "ru" ? "en" : "ru"; paint(); };
+if (q.get("block")) $("block").value = q.get("block");
+if (q.get("room")) $("room").value = q.get("room");
+paint();
+if (q.get("block") && q.get("room")) calc();
+</script>
+</body>
+</html>

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS payouts (         -- выплаты и возврат
   ts REAL
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS subs (tg_id INTEGER, stake INTEGER, ts REAL, PRIMARY KEY (tg_id, stake));  -- 🔔 3 из 4
 CREATE TABLE IF NOT EXISTS users (            -- с 01.12: кто нажимал /start (только ID, для рассылок)
   tg_id INTEGER PRIMARY KEY,
   first_ts REAL,
@@ -58,6 +59,8 @@ MIGRATIONS = [
     "ALTER TABLE codes ADD COLUMN reminded INTEGER DEFAULT 0",
     # 03.12: язык игрока ru/en
     "ALTER TABLE users ADD COLUMN lang TEXT",
+    # 03.12, волна 2: напоминание за 2 ч до таймаута
+    "ALTER TABLE rooms ADD COLUMN warned INTEGER DEFAULT 0",
 ]
 
 

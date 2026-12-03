@@ -275,6 +275,39 @@ async def main():
                   "EN: итог комнаты каждому на его языке"))
     lang.use("ru")
 
+    # 12. волна 2
+    lang.use("ru"); msgs.clear()
+    # п.1 подписка на 3 из 4 (ставка 3 — свежая комната)
+    res.append(ok(g.subscribe(900, 3) is True and g.subscribe(900, 3) is False and g.subscribe(900, 3) is True,
+                  "подписка 🔔: включается и снимается"))
+    for j in range(3):
+        a = g.code_for(901 + j, 3); node.pay(f"PRIZM-S{j}", a); await g.tick()
+    al = [m for tg, m in msgs if tg == 900 and "Осталось одно место" in m]
+    res.append(ok(len(al) == 1, "подписка: при 3 из 4 подписчику одно сообщение"))
+    # п.3 за 2 ч до таймаута — одно напоминание
+    msgs.clear(); clock.t += 10 * 3600 + 60; await g.timeouts(); await g.timeouts()
+    w = [m for tg, m in msgs if "2 часа" in m and tg in (901, 902, 903)]
+    res.append(ok(len(w) == 3, "за 2 ч до возврата: по одному каждому игроку комнаты"))
+    # п.2 «Ещё раз» и п.8 итоги
+    a = g.code_for(904, 3); node.pay("PRIZM-S3", a); await g.tick(); msgs.clear(); node.h += 2; await g.tick()
+    rr = [m for tg, m in msgs if tg == 901 and "Итог" in m]
+    res.append(ok(bool(rr) and "Сыграно: 1" in g.my_totals(901), "итог комнаты и «Мои игры»: сыграно 1"))
+    # п.9 «Золотой час»: пятница 20:00 МСК, раз в неделю, только тем, кто ставил
+    fri = _dt.datetime.fromtimestamp(clock.t, msk)
+    fri = (fri + _dt.timedelta(days=(4 - fri.weekday()) % 7 + 7)).replace(hour=20, minute=1)
+    clock.t = fri.timestamp(); msgs.clear(); await g.golden_hour(); await g.golden_hour()
+    gold = [tg for tg, m in msgs if "Золотой час" in m or "Golden Hour" in m]
+    res.append(ok(len(gold) == len(g.players()) and len(set(gold)) == len(gold) and 900 not in gold,
+                  "Золотой час: каждому игроку один раз, без тех, кто не ставил"))
+    # п.10 недельный топ в канал: воскресенье 20:00
+    clock.t = (fri + _dt.timedelta(days=2)).timestamp(); msgs.clear(); await g.weekly_top(); await g.weekly_top()
+    top = [m for tg, m in msgs if tg == "-100777"]
+    res.append(ok(len(top) == 1 and "Самые активные" in top[0] and "?" not in top[0], "недельный топ: один пост"))
+    import texts as TT
+    res.append(ok(all("?" not in getattr(TT, k) for k in ("SUB_ON", "SUB_ALERT", "ROOM_2H", "INVITE_MENU",
+                                                           "INLINE_CARD", "GOLDEN", "TOP_POST")),
+                  "волна 2: в текстах нет вопросов"))
+
     # 11. тестовый режим: выплаты не уходят
     C.PAYOUTS_ENABLED = False
     g.set_paused(False); node.bal = 1000 * NQT
