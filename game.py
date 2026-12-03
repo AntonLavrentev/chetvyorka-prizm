@@ -1,14 +1,19 @@
 """Логика игры. Не зависит от Telegram: уведомления идут через notify(tg_id, text)."""
+import datetime
 import secrets
+import sqlite3
 import time
 
 import config as C
-import texts as T
+from lang import T, guess, use
 from db import kv_get, kv_set
 from prizm import NQT, PrizmError
 from proverka import order, winner_index
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+DONATE_CENTS = 66  # сумма с окончанием .66 — донат в Фонд бота
 
 
 class Game:
@@ -28,6 +33,86 @@ class Game:
                          (tg_id, self.now(), ref[:32]))
         self.con.commit()
 
+    # ---------- «Собиратель»: 3 приглашённых друга сделали ставку ----------
+    COLLECTOR_N = 3
+
+    def friends_in_game(self, tg_id: int) -> int:
+        return self.con.execute(
+            "SELECT COUNT(DISTINCT u.tg_id) FROM users u JOIN bets b ON b.tg_id=u.tg_id "
+            "WHERE u.ref=? AND u.tg_id<>?", (f"u{tg_id}", tg_id)).fetchone()[0]
+
+    def collector_line(self, tg_id: int) -> str:
+        n = self.friends_in_game(tg_id)
+        if n >= self.COLLECTOR_N:
+            return T.COLLECTOR_YES.format(n=n)
+        return T.COLLECTOR_PROGRESS.format(n=n, need=self.COLLECTOR_N)
+
+    async def check_collector(self, tg_id: int):
+        """Вызывается после первой ставки игрока: засчитать другу, который позвал."""
+        if self.con.execute("SELECT COUNT(*) FROM bets WHERE tg_id=?", (tg_id,)).fetchone()[0] != 1:
+            return
+        r = self.con.execute("SELECT ref FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+        if not r or not (r["ref"] or "").startswith("u") or not r["ref"][1:].isdigit():
+            return
+        host = int(r["ref"][1:])
+        if host == tg_id:
+            return
+        n = self.friends_in_game(host)
+        if n == self.COLLECTOR_N:
+            self.speak(host)
+            await self.notify(host, T.COLLECTOR_NEW)
+        elif n < self.COLLECTOR_N:
+            self.speak(host)
+            await self.notify(host, T.COLLECTOR_STEP.format(n=n, need=self.COLLECTOR_N))
+
+    # ---------- «Хранители PRIZM»: значок 🛡 (база Хранителей — только чтение) ----------
+    def guardian_badges(self, wallets) -> dict:
+        try:
+            hc = sqlite3.connect(f"file:{C.HRANITELI_DB}?mode=ro", uri=True, timeout=2)
+            q = ",".join("?" * len(wallets))
+            rows = hc.execute(f"SELECT address, balance_nqt, hold_since FROM members "
+                              f"WHERE confirmed_at IS NOT NULL AND address IN ({q})", list(wallets)).fetchall()
+            hc.close()
+        except Exception:
+            return {}
+        today = datetime.datetime.fromtimestamp(self.now(), datetime.timezone.utc).date()
+        out = {}
+        for addr, bal, since in rows:
+            label = T.BADGE_MEMBER
+            if (bal or 0) >= 1000 * NQT:
+                label = T.BADGE_HOLDER
+                try:
+                    days = (today - datetime.date.fromisoformat(since)).days if since else 0
+                except ValueError:
+                    days = 0
+                for need in (365, 100, 30):
+                    if days >= need:
+                        label = T.BADGE_GUARD.format(d=need)
+                        break
+            out[addr] = label
+        return out
+
+    # ---------- язык игрока ----------
+    def user_lang(self, tg_id: int, code: str | None = None) -> str:
+        r = self.con.execute("SELECT lang FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+        if r and r["lang"]:
+            return r["lang"]
+        lang = guess(code) if code is not None else "ru"
+        if code is not None:
+            self.touch_user(tg_id)
+            self.con.execute("UPDATE users SET lang=? WHERE tg_id=? AND lang IS NULL", (lang, tg_id))
+            self.con.commit()
+        return lang
+
+    def set_lang(self, tg_id: int, lang: str):
+        self.touch_user(tg_id)
+        self.con.execute("UPDATE users SET lang=? WHERE tg_id=?", (lang, tg_id))
+        self.con.commit()
+
+    def speak(self, tg_id):
+        """Перед сообщением игроку: тексты на его языке."""
+        use(self.user_lang(tg_id) if isinstance(tg_id, int) else "ru")
+
     def audience(self):
         """Все, кто нажимал /start или брал сумму."""
         return [r[0] for r in self.con.execute(
@@ -45,7 +130,7 @@ class Game:
             return r["amount_nqt"]
         busy = {row["amount_nqt"] - stake * NQT for row in self.con.execute(
             "SELECT amount_nqt FROM codes WHERE stake=? AND used=0", (stake,))}
-        free = [t for t in range(1, NQT) if t not in busy]
+        free = [t for t in range(1, NQT) if t not in busy and t != DONATE_CENTS]  # .66 — донат
         if not free:
             return None
         amount = stake * NQT + secrets.choice(free)
@@ -53,6 +138,31 @@ class Game:
                          (f"{stake}:{amount}:{secrets.token_hex(8)}", tg_id, stake, self.now(), amount))
         self.con.commit()
         return amount
+
+    REMIND_AFTER = 30 * 60
+
+    async def remind_codes(self):
+        """Через 30 минут без оплаты — одно напоминание с суммой."""
+        rows = self.con.execute(
+            "SELECT code,tg_id,stake,amount_nqt,created FROM codes WHERE used=0 AND COALESCE(reminded,0)=0 "
+            "AND created<?", (self.now() - self.REMIND_AFTER,)).fetchall()
+        for r in rows:
+            self.con.execute("UPDATE codes SET reminded=1 WHERE code=?", (r["code"],))
+            self.con.commit()
+            left_h = max(1, round((r["created"] + C.ROOM_TIMEOUT_H * 3600 - self.now()) / 3600))
+            self.speak(r["tg_id"])
+            await self.notify(r["tg_id"], T.REMIND.format(amount=f"{r['amount_nqt'] / NQT:.2f}",
+                                                          account=C.BOT_ACCOUNT, h=left_h),
+                              [(T.BTN_PAID, f"paid:{r['amount_nqt']}")])
+
+    def paid_status(self, tg_id: int, amount_nqt: int) -> str:
+        r = self.con.execute("SELECT used FROM codes WHERE tg_id=? AND amount_nqt=? ORDER BY created DESC",
+                             (tg_id, amount_nqt)).fetchone()
+        if r is None or r["used"] == 2:
+            return T.PAID_EXPIRED
+        if r["used"] == 1:
+            return T.PAID_OK
+        return T.PAID_WAIT.format(amount=f"{amount_nqt / NQT:.2f}")
 
     def expire_codes(self):
         limit = self.now() - C.ROOM_TIMEOUT_H * 3600
@@ -95,7 +205,8 @@ class Game:
             return  # мелочь без кода не возвращаем: защита запаса от спама
         self.queue_payout(f"refund:{t['tx']}", "refund", t["sender"], t["amount_nqt"], tg_id, None, reason)
         if tg_id:
-            await self.notify(tg_id, T.REFUND.format(amount=t["amount_nqt"] / NQT, reason=reason))
+            self.speak(tg_id)
+            await self.notify(tg_id, T.REFUND.format(amount=t["amount_nqt"] / NQT, reason=T.REASON.get(reason, reason)))
 
     # ---------- входящий перевод ----------
     def stake_of(self, amount_nqt: int):
@@ -115,6 +226,11 @@ class Game:
             return await self.notify(C.ADMIN_ID, T.ADMIN_TOPUP.format(amount=amount / NQT, frm=t["sender"]))
         code = self.con.execute("SELECT * FROM codes WHERE amount_nqt=? AND used=0 ORDER BY created DESC",
                                 (amount,)).fetchone()
+        if not code and amount % NQT == DONATE_CENTS:  # .66 — донат, не ставка
+            fund = int(kv_get(self.con, "fund_nqt", "0")) + amount
+            kv_set(self.con, "fund_nqt", str(fund))
+            return await self.notify(C.ADMIN_ID, T.ADMIN_DONATE.format(amount=amount / NQT, frm=t["sender"],
+                                                                         fund=fund / NQT))
         if not code:
             stake = self.stake_of(amount)
             if stake is None:  # не похоже на ставку — пополнение запаса
@@ -138,16 +254,27 @@ class Game:
             self.con.execute("UPDATE rooms SET first_bet_ts=? WHERE id=?", (self.now(), room["id"]))
         self.con.commit()
 
+        await self.check_collector(tg_id)
         bets = self.bets(room["id"])
         if len(bets) >= C.PLAYERS:
             full_h = max(b["height"] for b in bets)
             self.con.execute("UPDATE rooms SET status='drawing', full_height=? WHERE id=?", (full_h, room["id"]))
             self.con.commit()
             for b in bets:
+                self.speak(b["tg_id"])
                 await self.notify(b["tg_id"], T.ROOM_FULL.format(room=room["id"], seats=T.seats(4)))
         else:
+            self.speak(tg_id)
             await self.notify(tg_id, T.BET_OK.format(n=len(bets), room=room["id"], stake=stake,
                                                      seats=T.seats(len(bets))))
+            # живые комнаты: остальным игрокам — «+1 игрок»
+            left = C.PLAYERS - len(bets)
+            for b in bets:
+                if b["tg_id"] != tg_id:
+                    self.speak(b["tg_id"])
+                    tail = T.PLUS_LAST if left == 1 else T.PLUS_MORE.format(left=left)
+                    await self.notify(b["tg_id"], T.PLUS_ONE.format(room=room["id"], seats=T.seats(len(bets)),
+                                                                    tail=tail), [(T.BTN_INVITE, "invite")])
 
     # ---------- розыгрыш ----------
     async def draw(self, height: int):
@@ -165,14 +292,47 @@ class Game:
             self.con.commit()
             self.queue_payout(f"win:{room['id']}", "win", win["sender"], bank, win["tg_id"], room["id"],
                               f"комната {room['id']}")
+            await self.post_channel(room, bets, i, block, bank)
+            badges = self.guardian_badges([o["sender"] for o in bets])
             for k, b in enumerate(bets):
+                self.speak(b["tg_id"])
+                badges = self.guardian_badges([o["sender"] for o in bets])
                 players = "\n".join(
                     T.PLAYER.format(icon="🏆" if j == i else "▫️", k=j + 1, wallet=T.short(o["sender"]),
-                                    mark=" ← вы" if j == k else "")
+                                    mark=badges.get(o["sender"], "") + (" ← вы" if j == k else ""))
                     for j, o in enumerate(bets))
                 you = T.YOU_WIN if k == i else T.YOU_LOSE.format(you=k + 1)
                 text = T.RESULT.format(room=room["id"], players=players, n=i + 1, bank=bank / NQT, you_line=you)
-                await self.notify(b["tg_id"], text, buttons=[(T.BTN_PROOF, f"proof:{room['id']}")])
+                btns = [(T.BTN_PROOF, f"proof:{room['id']}")]
+                if k == i:
+                    btns.append((T.BTN_TIP, f"tip:{bank}"))
+                elif b["sender"] not in badges:
+                    text += "\n\n" + T.TO_GUARDIANS
+                    btns.append((T.BTN_GUARDIANS, "guardians"))
+                await self.notify(b["tg_id"], text, buttons=btns)
+
+    async def post_channel(self, room, bets, i, block, bank):
+        """Канал итогов: пост о каждой сыгранной комнате."""
+        ch = kv_get(self.con, "channel")
+        use("ru")  # канал — по-русски
+        if not ch:
+            return
+        league = C.league_of(room["stake"])
+        badges = self.guardian_badges([o["sender"] for o in bets])
+        players = "\n".join(T.PLAYER.format(icon="🏆" if j == i else "▫️", k=j + 1, wallet=T.short(o["sender"]),
+                                            mark=badges.get(o["sender"], "")) for j, o in enumerate(bets))
+        text = T.CHANNEL_POST.format(head=T.CHANNEL_HEAD[league], league=T.LEAGUE_NAME[league], room=room["id"],
+                                     stake=T.num(room["stake"]), players=players, n=i + 1,
+                                     bank=T.num_f(bank / NQT), block=block)
+        await self.notify(ch, text, [(T.BTN_CHANNEL_PLAY, "play")])
+
+    def fund(self) -> float:
+        return int(kv_get(self.con, "fund_nqt", "0")) / NQT
+
+    @staticmethod
+    def tip_amount(bank_nqt: int) -> str:
+        """1 % банка, целые PRIZM, плюс .66 — метка доната."""
+        return f"{max(0, bank_nqt // NQT // 100)}.66"
 
     def proof_text(self, room_id: int):
         room = self.con.execute("SELECT * FROM rooms WHERE id=? AND status='done'", (room_id,)).fetchone()
@@ -215,6 +375,7 @@ class Game:
             for b in self.bets(room["id"]):
                 self.queue_payout(f"refund:{b['tx']}", "refund", b["sender"], b["amount_nqt"],
                                   b["tg_id"], room["id"], "комната не собралась")
+                self.speak(b["tg_id"])
                 await self.notify(b["tg_id"], T.TIMEOUT.format(room=room["id"], h=int(C.ROOM_TIMEOUT_H)))
 
     # ---------- отправка ----------
@@ -267,6 +428,7 @@ class Game:
             self.con.execute("UPDATE payouts SET status='sent', out_tx=? WHERE id=?", (out, p["id"]))
             self.con.commit()
             if p["tg_id"]:
+                self.speak(p["tg_id"])
                 await self.notify(p["tg_id"], T.SENT.format(amount=p["amount_nqt"] / NQT, tx=out))
 
     # ---------- запас ----------
@@ -292,6 +454,39 @@ class Game:
             await self.notify(C.ADMIN_ID, T.ADMIN_RESUMED.format(free=free / NQT))
         return bal, free
 
+    # ---------- утренняя сводка владельцу, 9:00 МСК ----------
+    MSK = datetime.timezone(datetime.timedelta(hours=3))
+
+    def summary_text(self, bal_nqt: int, free_nqt: int) -> str:
+        since = self.now() - 86400
+        q = lambda sql: self.con.execute(sql, (since,)).fetchone()[0]
+        bets = q("SELECT COUNT(*) FROM bets WHERE ts>?")
+        players = q("SELECT COUNT(DISTINCT tg_id) FROM bets WHERE ts>?")
+        new_users = q("SELECT COUNT(*) FROM users WHERE first_ts>?")
+        took = q("SELECT COUNT(DISTINCT tg_id) FROM codes WHERE created>?")
+        wins = q("SELECT COUNT(*) FROM payouts WHERE kind='win' AND ts>?")
+        won = q("SELECT COALESCE(SUM(amount_nqt),0) FROM payouts WHERE kind='win' AND ts>?") / NQT
+        refunds = q("SELECT COUNT(*) FROM payouts WHERE kind='refund' AND ts>?")
+        stuck = self.con.execute("SELECT COUNT(*) FROM payouts WHERE status IN ('stuck','new','sending')").fetchone()[0]
+        open_rooms = [f"{T.num(r['stake'])}: {n}/4" for r in
+                      self.con.execute("SELECT * FROM rooms WHERE status='open' ORDER BY stake").fetchall()
+                      if (n := len(self.bets(r["id"])))]
+        return T.SUMMARY.format(
+            new_users=new_users, took=took, players=players, bets=bets, wins=wins, won=T.num_f(won),
+            refunds=refunds, open_rooms=", ".join(open_rooms) or "все пустые",
+            bal=T.num_f(bal_nqt / NQT), free=T.num_f(free_nqt / NQT), fund=T.num_f(self.fund()),
+            pause="⏸ на паузе" if self.paused() else "▶️ приём открыт",
+            stuck=(T.SUMMARY_STUCK.format(n=stuck) if stuck else ""))
+
+    async def morning_summary(self):
+        now = datetime.datetime.fromtimestamp(self.now(), self.MSK)
+        today = now.date().isoformat()
+        if now.hour < 9 or kv_get(self.con, "summary_day") == today:
+            return
+        kv_set(self.con, "summary_day", today)
+        bal = await self.node.balance_nqt(C.BOT_ACCOUNT)
+        await self.notify(C.ADMIN_ID, self.summary_text(bal, bal - self.locked_nqt()))
+
     # ---------- один такт ----------
     async def tick(self):
         height = await self.node.height()
@@ -304,6 +499,8 @@ class Game:
             await self.handle_payment(t)
         await self.draw(height)
         await self.timeouts()
+        await self.remind_codes()
         self.expire_codes()
         await self.send_payouts()
         await self.check_reserve()
+        await self.morning_summary()

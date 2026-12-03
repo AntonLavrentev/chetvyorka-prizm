@@ -54,6 +54,10 @@ MIGRATIONS = [
     # 30.11: код игрока — сотые в сумме перевода (кошелёк шифрует комментарий)
     "ALTER TABLE codes ADD COLUMN amount_nqt INTEGER",
     "ALTER TABLE bets ADD COLUMN amount_nqt INTEGER",
+    # 03.12: напоминание через 30 минут после выдачи суммы
+    "ALTER TABLE codes ADD COLUMN reminded INTEGER DEFAULT 0",
+    # 03.12: язык игрока ru/en
+    "ALTER TABLE users ADD COLUMN lang TEXT",
 ]
 
 

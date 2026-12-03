@@ -169,6 +169,112 @@ async def main():
     res.append(ok(T.num(1_000_000) == "1 000 000" and all("?" not in d for d in T.LEAGUE_DESC.values())
                   and "?" not in T.NEWS_LEAGUES, "лиги: числа с пробелами, в описаниях нет вопросов"))
 
+    # 10в. конверсия: напоминание через 30 мин, одно; кнопка «Я оплатил»
+    a = g.code_for(91, 2)
+    res.append(ok(g.paid_status(91, a) == T.PAID_WAIT.format(amount=f"{a / NQT:.2f}"), "«Я оплатил» до перевода — ждём"))
+    msgs.clear(); clock.t += 29 * 60; await g.remind_codes()
+    early = [m for tg, m in msgs if tg == 91]
+    clock.t += 2 * 60; await g.remind_codes(); await g.remind_codes()
+    rem = [m for tg, m in msgs if tg == 91]
+    res.append(ok(not early and len(rem) == 1 and f"{a / NQT:.2f}" in rem[0] and "?" not in rem[0],
+                  "напоминание: не раньше 30 мин, ровно одно, с суммой"))
+    g.con.execute("UPDATE codes SET used=1 WHERE amount_nqt=? AND tg_id=91", (a,))
+    res.append(ok(g.paid_status(91, a) == T.PAID_OK and g.paid_status(91, 999) == T.PAID_EXPIRED
+                  and "?" not in T.PAID_WAIT + T.PAID_OK + T.PAID_EXPIRED, "«Я оплатил»: принята / не действует"))
+
+    # 10г. живые комнаты: второй игрок → первому «+1»
+    g.set_paused(False); node.bal = 100000 * NQT
+    msgs.clear()
+    a1 = g.code_for(201, 3); node.pay("PRIZM-L1", a1); await g.tick()
+    a2 = g.code_for(202, 3); node.pay("PRIZM-L2", a2); await g.tick()
+    plus = [m for tg, m in msgs if tg == 201 and "+1 игрок" in m]
+    res.append(ok(len(plus) == 1 and "🟢🟢⚪️⚪️" in plus[0] and not [m for tg, m in msgs if tg == 202 and "+1" in m],
+                  "живые комнаты: «+1 игрок» уходит соседу, не самому плательщику"))
+
+    # 10д. донат .66: в фонд, не ставка и не возврат; сотые 66 игрокам не выдаются
+    msgs.clear(); refunds_before = len(g.con.execute("SELECT * FROM payouts").fetchall())
+    node.pay("PRIZM-DON", 100 * NQT + 66); node.pay("PRIZM-DON2", 2 * NQT + 66); await g.tick()
+    res.append(ok(abs(g.fund() - 103.32) < 1e-9
+                  and len(g.con.execute("SELECT * FROM payouts").fetchall()) == refunds_before,
+                  "донат: 100.66 и 2.66 → фонд 103.32, без возврата"))
+    got = [g.code_for(300 + i, 500) for i in range(98)]; cents = {a - 500 * NQT for a in got if a}
+    res.append(ok(66 not in cents and len(cents) == 98 and g.code_for(999, 500) is None and Game.tip_amount(400 * NQT) == "4.66"
+                  and "?" not in T.FUND + T.TIP, "сотые ,66 не выдаются; чаевые 1 % = 4.66"))
+
+    # 10е. канал итогов
+    from db import kv_set
+    kv_set(g.con, "channel", "-100777")
+    msgs.clear()
+    for j in range(4):
+        a = g.code_for(400 + j, 1); node.pay(f"PRIZM-CH{j}", a)
+    await g.tick(); node.h += 2; await g.tick()
+    post = [m for tg, m in msgs if tg == "-100777"]
+    res.append(ok(len(post) == 1 and "Начальная" in post[0] and "Блок PRIZM" in post[0] and "?" not in post[0],
+                  "канал итогов: один пост о сыгранной комнате"))
+
+    # 10ж. «Собиратель»: три друга по ссылке u<ID> сделали ставку
+    msgs.clear()
+    g.touch_user(500); g.touch_user(500 + 500, "u500")  # сам себя не считает
+    for j in range(3):
+        g.touch_user(501 + j, "u500")
+        a = g.code_for(501 + j, 2); node.pay(f"PRIZM-F{j}", a)
+        await g.tick()
+    got = [m for tg, m in msgs if tg == 500]
+    res.append(ok(g.friends_in_game(500) == 3 and len(got) == 3 and "Собиратель" in got[-1]
+                  and "Собиратель" in g.collector_line(500) and "?" not in T.COLLECTOR_NEW + T.COLLECTOR_PROGRESS,
+                  "Собиратель: 1 из 3, 2 из 3, статус на третьем"))
+
+    # 10з. Хранители: значок 🛡 по базе Хранителей (только чтение)
+    import sqlite3, tempfile, datetime
+    hp = os.path.join(tempfile.mkdtemp(), "h.db")
+    hc = sqlite3.connect(hp)
+    hc.execute("CREATE TABLE members (address TEXT, confirmed_at TEXT, balance_nqt INTEGER, hold_since TEXT)")
+    day = datetime.datetime.fromtimestamp(clock.t, datetime.timezone.utc).date()
+    hc.executemany("INSERT INTO members VALUES(?,?,?,?)", [
+        ("PRIZM-G1", "x", 5000 * NQT, (day - datetime.timedelta(days=40)).isoformat()),
+        ("PRIZM-G2", "x", 1500 * NQT, day.isoformat()),
+        ("PRIZM-G3", "x", 10 * NQT, None),
+        ("PRIZM-G4", None, 9999 * NQT, None)])
+    hc.commit(); hc.close()
+    C.HRANITELI_DB = hp
+    bd = g.guardian_badges(["PRIZM-G1", "PRIZM-G2", "PRIZM-G3", "PRIZM-G4", "PRIZM-X"])
+    C.HRANITELI_DB = "/нет/такой.db"
+    res.append(ok(bd == {"PRIZM-G1": " 🛡 Хранитель 30", "PRIZM-G2": " 🛡 Держатель", "PRIZM-G3": " 🛡"}
+                  and g.guardian_badges(["PRIZM-G1"]) == {} and "?" not in T.TO_GUARDIANS,
+                  "Хранители: значки по статусу, без базы — без значков"))
+
+    # 10и. утренняя сводка: в 9:00 МСК, раз в день
+    import datetime as _dt
+    msk = _dt.timezone(_dt.timedelta(hours=3))
+    base = _dt.datetime.fromtimestamp(clock.t, msk).replace(hour=8, minute=59, second=0) + _dt.timedelta(days=1)
+    clock.t = base.timestamp(); msgs.clear()
+    await g.morning_summary(); early = len(msgs)
+    clock.t += 120; await g.morning_summary(); await g.morning_summary()
+    s = [m for tg, m in msgs if "сводка" in m]
+    res.append(ok(early == 0 and len(s) == 1 and "Ставок" in s[0] and "?" not in s[0],
+                  "сводка: не раньше 9:00, ровно одна в день"))
+
+    # 10к. EN: язык по Telegram, переключение, причины возврата, итог на языке игрока
+    import lang, texts_en as EN
+    res.append(ok(g.user_lang(700, "en-US") == "en" and g.user_lang(701, "ru") == "ru" and g.user_lang(702, "de") == "en"
+                  and g.user_lang(700, "ru") == "en", "язык: по Telegram при первом заходе, потом сохранённый"))
+    g.set_lang(701, "en"); g.speak(701)
+    en_ok = T.PAID_EXPIRED == lang.T.PAID_EXPIRED  # T здесь — русский модуль
+    res.append(ok(lang.T.PAID_EXPIRED == EN.PAID_EXPIRED and not en_ok and lang.T.REASON["комната не собралась"]
+                  and lang.T.num(1000000) == "1,000,000" and lang.T.ADMIN_TOPUP == T.ADMIN_TOPUP,
+                  "EN: тексты, причины, числа; админские — по-русски"))
+    lang.use("ru")
+    msgs.clear()
+    g.set_lang(801, "en")
+    for j in range(4):
+        a = g.code_for(801 + j, 2); node.pay(f"PRIZM-EN{j}", a)
+    await g.tick(); node.h += 2; await g.tick()
+    r801 = [m for tg, m in msgs if tg == 801 and ("Result" in m or "Итог" in m)]
+    r802 = [m for tg, m in msgs if tg == 802 and "Ставка принята" in m]
+    res.append(ok(bool(r801) and bool(r802) and "Result" in r801[0],
+                  "EN: итог комнаты каждому на его языке"))
+    lang.use("ru")
+
     # 11. тестовый режим: выплаты не уходят
     C.PAYOUTS_ENABLED = False
     g.set_paused(False); node.bal = 1000 * NQT

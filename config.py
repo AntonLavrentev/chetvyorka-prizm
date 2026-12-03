@@ -48,6 +48,9 @@ FEE_NQT = int(_env("FEE_NQT", "0"))
 # Реальные выплаты. Включает владелец. Работают только со своей нодой на этом сервере.
 PAYOUTS_ENABLED = _env("PAYOUTS_ENABLED", "0") == "1"
 
+# 03.12: база бота «Хранители PRIZM» — только чтение, для значка 🛡
+HRANITELI_DB = _env("HRANITELI_DB", "/opt/hraniteli/hraniteli.db")
+HRANITELI_BOT = "hraniteli_prizm_bot"
 DB_PATH = _env("DB_PATH", "chetvyorka.db")
 
 

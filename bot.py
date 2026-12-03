@@ -10,8 +10,8 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            ReplyKeyboardMarkup)
 
 import config as C
-import texts as T
-from db import connect, kv_set
+from lang import T, both, guess, use
+from db import connect, kv_get, kv_set
 from game import Game
 from prizm import NQT, Prizm
 
@@ -29,7 +29,18 @@ async def notify(tg_id, text, buttons=None):
         return
     kb = None
     if buttons:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d)] for t, d in buttons])
+        rows = []
+        for t, d in buttons:
+            if d == "invite":  # «Позвать друга» — ссылка «поделиться»
+                rows.append([InlineKeyboardButton(text=t, url=await invite_url(tg_id))])
+            elif d == "guardians":  # мост в «Хранители PRIZM»
+                rows.append([InlineKeyboardButton(text=t, url=f"https://t.me/{C.HRANITELI_BOT}?start=chetvyorka")])
+            elif d == "play":  # из канала — в бота
+                me = await bot.get_me()
+                rows.append([InlineKeyboardButton(text=t, url=f"https://t.me/{me.username}?start=kanal")])
+            else:
+                rows.append([InlineKeyboardButton(text=t, callback_data=d)])
+        kb = InlineKeyboardMarkup(inline_keyboard=rows)
     try:
         await bot.send_message(tg_id, text, reply_markup=kb)
     except Exception as e:  # пользователь заблокировал бота и т. п.
@@ -71,14 +82,27 @@ def is_admin(m: Message) -> bool:
     return m.from_user and m.from_user.id == C.ADMIN_ID
 
 
-MENU = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
-    [KeyboardButton(text=T.BTN_PLAY)],
-    [KeyboardButton(text=T.BTN_GAMES), KeyboardButton(text=T.BTN_RULES)]])
+def menu():
+    """Нижнее меню на языке игрока (язык уже выставлен middleware)."""
+    return ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
+        [KeyboardButton(text=T.BTN_PLAY)],
+        [KeyboardButton(text=T.BTN_GAMES), KeyboardButton(text=T.BTN_RULES)],
+        [KeyboardButton(text=T.BTN_FUND), KeyboardButton(text=T.LANG_BTN)]])
 
 
-async def invite_url():
+@dp.update.outer_middleware()
+async def set_lang(handler, event, data):
+    """Перед каждым обновлением — язык игрока: сохранённый или по языку Telegram."""
+    user = data.get("event_from_user")
+    if user:
+        use(game.user_lang(user.id, user.language_code))
+    return await handler(event, data)
+
+
+async def invite_url(tg_id=None):
+    """Личная ссылка u<ID> — для статуса «Собиратель»; без ID — общая метка drug."""
     me = await bot.get_me()
-    link = f"https://t.me/{me.username}?start=drug"
+    link = f"https://t.me/{me.username}?start={f'u{tg_id}' if tg_id else 'drug'}"
     return f"https://t.me/share/url?url={quote(link)}&text={quote(T.INVITE)}"
 
 
@@ -126,7 +150,7 @@ async def stat(m: Message):
     users = q("SELECT COUNT(*) FROM users")
     took = q("SELECT COUNT(DISTINCT tg_id) FROM codes")
     played = q("SELECT COUNT(DISTINCT tg_id) FROM bets")
-    invited = q("SELECT COUNT(*) FROM users WHERE ref='drug'")
+    invited = q("SELECT COUNT(*) FROM users WHERE ref='drug' OR ref LIKE 'u%'")
     bets = q("SELECT COUNT(*) FROM bets")
     rooms = q("SELECT COUNT(*) FROM rooms WHERE status='done'")
     won = q("SELECT COALESCE(SUM(amount_nqt),0) FROM payouts WHERE kind='win' AND status='sent'") / NQT
@@ -144,24 +168,68 @@ async def stat(m: Message):
 async def start(m: Message):
     parts = (m.text or "").split(maxsplit=1)
     game.touch_user(m.from_user.id, parts[1] if len(parts) > 1 else "")
-    await m.answer("👋", reply_markup=MENU)
+    await m.answer("👋", reply_markup=menu())
     await m.answer(T.CHOOSE_LEAGUE, reply_markup=leagues_kb())
 
 
-@dp.message(F.text == T.BTN_PLAY)
+@dp.message(F.text.in_(both("BTN_PLAY")))
 async def play(m: Message):
     await m.answer(T.CHOOSE_LEAGUE, reply_markup=leagues_kb())
 
 
-@dp.message(F.text == T.BTN_RULES)
+@dp.message(Command("kanal"))
+async def kanal(m: Message):
+    """/kanal @имя_канала — канал итогов. /kanal off — выключить."""
+    if not is_admin(m):
+        return
+    arg = (m.text.split(maxsplit=1) + [""])[1].strip()
+    if arg == "off":
+        kv_set(con, "channel", "")
+        return await m.answer("Канал итогов выключен.")
+    if not arg:
+        return await m.answer(f"Канал итогов: {kv_get(con, 'channel') or 'не задан'}. Задать: /kanal @имя_канала")
+    try:
+        msg = await bot.send_message(arg, T.CHANNEL_HELLO)
+    except Exception as e:
+        return await m.answer(f"Не могу писать в {arg}: {e}. Бот должен быть админом канала с правом публикации.")
+    kv_set(con, "channel", str(msg.chat.id))
+    await m.answer(f"✅ Канал итогов: {msg.chat.title} ({msg.chat.id}). Пробный пост опубликован.")
+
+
+@dp.message(F.text.in_(both("LANG_BTN")))
+async def switch_lang(m: Message):
+    new = "ru" if game.user_lang(m.from_user.id) == "en" else "en"
+    game.set_lang(m.from_user.id, new)
+    use(new)
+    await m.answer(T.LANG_DONE, reply_markup=menu())
+    await m.answer(T.CHOOSE_LEAGUE, reply_markup=leagues_kb())
+
+
+@dp.message(F.text.in_(both("BTN_FUND")))
+async def fund(m: Message):
+    await m.answer(T.FUND.format(fund=T.num_f(game.fund()), account=C.BOT_ACCOUNT), reply_markup=menu())
+
+
+@dp.callback_query(F.data.startswith("tip:"))
+async def tip(c: CallbackQuery):
+    try:
+        bank = int(c.data.split(":")[1])
+    except ValueError:
+        return await c.answer()
+    await c.message.answer(T.TIP.format(amount=game.tip_amount(bank), account=C.BOT_ACCOUNT))
+    await c.answer()
+
+
+@dp.message(F.text.in_(both("BTN_RULES")))
 async def rules(m: Message):
-    await m.answer(T.RULES.format(stakes=", ".join(str(s) for s in C.STAKES)), reply_markup=MENU)
+    await m.answer(T.RULES.format(stakes=", ".join(str(s) for s in C.STAKES)), reply_markup=menu())
 
 
-@dp.message(F.text == T.BTN_GAMES)
+@dp.message(F.text.in_(both("BTN_GAMES")))
 async def my_games(m: Message):
     rows = game.my_games(m.from_user.id)
-    await m.answer(T.MY_HEAD + "\n" + "\n".join(rows) if rows else T.MY_EMPTY, reply_markup=MENU)
+    text = T.MY_HEAD + "\n" + "\n".join(rows) if rows else T.MY_EMPTY
+    await m.answer(text + "\n\n" + game.collector_line(m.from_user.id), reply_markup=menu())
 
 
 @dp.callback_query(F.data.startswith("proof:"))
@@ -169,6 +237,16 @@ async def proof(c: CallbackQuery):
     text = game.proof_text(int(c.data.split(":")[1]))
     if text:
         await c.message.answer(text)
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("paid:"))
+async def paid(c: CallbackQuery):
+    try:
+        amount = int(c.data.split(":")[1])
+    except ValueError:
+        return await c.answer()
+    await c.message.answer(game.paid_status(c.from_user.id, amount))
     await c.answer()
 
 
@@ -187,9 +265,10 @@ async def pick(c: CallbackQuery):
     room, n, left_h = game.room_state(stake)
     left = T.LEFT.format(h=round(left_h)) if left_h is not None else ""
     me = await bot.get_me()
-    link = f"https://t.me/{me.username}?start=r{stake}"
+    link = f"https://t.me/{me.username}?start=u{c.from_user.id}"
     share = f"https://t.me/share/url?url={quote(link)}&text={quote(T.INVITE)}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👥 Позвать друга", url=share)]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.BTN_PAID, callback_data=f"paid:{amount}")],
+                                               [InlineKeyboardButton(text="👥 Позвать друга", url=share)]])
     await c.message.answer(T.PAY.format(stake=T.num(stake), league=T.LEAGUE_NAME[C.league_of(stake)],
                                         room=room["id"], n=n, seats=T.seats(n), account=C.BOT_ACCOUNT,
                                         amount=f"{amount / NQT:.2f}", left=left), reply_markup=kb)
@@ -244,6 +323,14 @@ async def otchet(m: Message):
     n_win = q("SELECT COUNT(*) FROM payouts WHERE kind='win' AND ts>?")
     n_ref = q("SELECT COUNT(*) FROM payouts WHERE kind='refund' AND ts>?")
     await m.answer(f"За сутки: ставок {n_bets}, выплат {n_win}, возвратов {n_ref}")
+
+
+@dp.message(Command("svodka"))
+async def svodka(m: Message):
+    if not is_admin(m):
+        return
+    bal = await node.balance_nqt(C.BOT_ACCOUNT)
+    await m.answer(game.summary_text(bal, bal - game.locked_nqt()))
 
 
 @dp.message(Command("zakryt"))
