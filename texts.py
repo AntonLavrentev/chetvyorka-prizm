@@ -196,7 +196,8 @@ PROOF = (
     "Блок PRIZM: <code>{block}</code>\n\n"
     "Ставки по порядку:\n{txs}\n\n"
     "Формула: sha256(«блок:комната») по модулю 4 → <b>{idx}</b> → игрок №{n}\n\n"
-    "Пересчитать самому:\n<code>python proverka.py {block} {room}</code>\n\n📂 Код и формула: <a href=\"https://github.com/AntonLavrentev/chetvyorka-prizm\">GitHub</a>"
+    "🌐 Пересчитать в браузере: <a href=\"https://antonlavrentev.github.io/chetvyorka-prizm/?block={block}&amp;room={room}&amp;lang=ru\">страница проверки</a>\n\n"
+    "Или на своём компьютере:\n<code>python proverka.py {block} {room}</code>\n\n📂 Код и формула: <a href=\"https://github.com/AntonLavrentev/chetvyorka-prizm\">GitHub</a>"
 )
 
 SENT = "💸 Отправлено <b>{amount:g} PRIZM</b>\nТранзакция: <code>{tx}</code>"
